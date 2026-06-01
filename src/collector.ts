@@ -1,8 +1,35 @@
-import * as Sentry from "@sentry/node";
-import { readFileSync, unlinkSync, existsSync, appendFileSync } from "node:fs";
+import {
+  readFileSync,
+  unlinkSync,
+  existsSync,
+  appendFileSync,
+  readdirSync,
+  statSync,
+  renameSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { loadPluginConfig, type ResolvedPluginConfig } from "./config.js";
 import { serializeAttribute } from "./serialize.js";
+
+// @sentry/node is heavy (~440ms to import + init). Only the SessionEnd and
+// realtime-server paths actually emit to Sentry, so load it lazily there and
+// keep append-only hook events (SessionStart/UserPromptSubmit/Pre/PostToolUse) cheap.
+let Sentry: typeof import("@sentry/node");
+async function ensureSentry(
+  config: ResolvedPluginConfig,
+): Promise<typeof import("@sentry/node")> {
+  if (!Sentry) {
+    Sentry = await import("@sentry/node");
+    Sentry.init({
+      dsn: config.dsn,
+      tracesSampleRate: config.tracesSampleRate,
+      environment: config.environment,
+      release: config.release,
+      debug: config.debug,
+    });
+  }
+  return Sentry;
+}
 
 // ── Helpers ──────────────────────────────────────────────────
 
@@ -199,6 +226,8 @@ async function processBatch(filePath: string, config: ResolvedPluginConfig): Pro
     return;
   }
 
+  await ensureSentry(config);
+
   const sessionStart = events.find((e) => e.hook_event_name === "SessionStart");
   const model = (sessionStart?.model as string) || (events[0]?.model as string) || "claude";
 
@@ -330,6 +359,74 @@ async function processBatch(filePath: string, config: ResolvedPluginConfig): Pro
   try {
     unlinkSync(filePath);
   } catch {}
+}
+
+// ── Orphan batch sweep ───────────────────────────────────────
+
+// Sessions whose SessionEnd never fired (crash/kill/force-quit) leave behind
+// batch files that are never sent and grow unbounded. On a clean SessionEnd we
+// opportunistically recover or expire stale orphans. Files newer than the age
+// threshold are left untouched, so we never disturb a still-active session.
+async function sweepOrphans(
+  config: ResolvedPluginConfig,
+  currentFile: string,
+): Promise<void> {
+  const maxAgeMs =
+    (Number(process.env.CLAUDE_SENTRY_ORPHAN_MAX_AGE_HOURS) || 6) * 3_600_000;
+  const maxBytes = 5 * 1024 * 1024;
+
+  let entries: string[];
+  try {
+    entries = readdirSync("/tmp");
+  } catch {
+    return;
+  }
+
+  const now = Date.now();
+  for (const name of entries) {
+    if (!name.startsWith("claude-sentry-") || !name.endsWith(".jsonl")) {
+      continue;
+    }
+    const full = `/tmp/${name}`;
+    if (full === currentFile) {
+      continue;
+    }
+
+    let st;
+    try {
+      st = statSync(full);
+    } catch {
+      continue;
+    }
+
+    // Fresh files may belong to a live session — never touch them.
+    if (now - st.mtimeMs < maxAgeMs) {
+      continue;
+    }
+
+    // Oversized abandoned batches: expire without sending to avoid huge slow flushes.
+    if (st.size > maxBytes) {
+      try {
+        unlinkSync(full);
+      } catch {}
+      continue;
+    }
+
+    // Claim atomically so concurrent SessionEnds don't double-send the same orphan.
+    const claim = `${full}.processing.${process.pid}`;
+    try {
+      renameSync(full, claim);
+    } catch {
+      continue;
+    }
+    try {
+      await processBatch(claim, config);
+    } catch {
+      try {
+        unlinkSync(claim);
+      } catch {}
+    }
+  }
 }
 
 // ── Real-time server mode ────────────────────────────────────
@@ -551,15 +648,6 @@ async function main(): Promise<void> {
 
   const { config } = loaded;
 
-  // Initialize Sentry
-  Sentry.init({
-    dsn: config.dsn,
-    tracesSampleRate: config.tracesSampleRate,
-    environment: config.environment,
-    release: config.release,
-    debug: config.debug,
-  });
-
   const timestamped = addTimestamp(event);
   // Normalize: Claude Code sends "sessionEnd" (camelCase) but other events are PascalCase
   const rawHookEvent = event.hook_event_name as string;
@@ -620,6 +708,7 @@ async function main(): Promise<void> {
     // On SessionEnd, process the collected events
     if (hookEvent === "SessionEnd") {
       await processBatch(logfile, config);
+      await sweepOrphans(config, logfile);
     }
   }
 }
@@ -628,13 +717,7 @@ async function main(): Promise<void> {
 const [, , command, configArg] = process.argv;
 if (command === "--serve" && configArg) {
   const config = JSON.parse(configArg) as ResolvedPluginConfig;
-  Sentry.init({
-    dsn: config.dsn,
-    tracesSampleRate: config.tracesSampleRate,
-    environment: config.environment,
-    release: config.release,
-    debug: config.debug,
-  });
+  await ensureSentry(config);
   startServer(config);
 } else {
   main().catch(() => process.exit(0));

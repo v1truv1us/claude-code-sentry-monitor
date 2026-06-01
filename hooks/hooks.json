@@ -6,7 +6,6 @@
           {
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/sentry-hook.sh",
-            "async": true,
             "timeout": 10
           }
         ]
@@ -18,7 +17,6 @@
           {
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/sentry-hook.sh",
-            "async": true,
             "timeout": 5
           }
         ]
